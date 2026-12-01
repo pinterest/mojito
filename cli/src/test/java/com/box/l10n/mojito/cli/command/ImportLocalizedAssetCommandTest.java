@@ -4,6 +4,8 @@ import com.box.l10n.mojito.cli.CLITestBase;
 import com.box.l10n.mojito.entity.Locale;
 import com.box.l10n.mojito.entity.Repository;
 import com.box.l10n.mojito.service.locale.LocaleService;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1081,5 +1083,102 @@ public class ImportLocalizedAssetCommandTest extends CLITestBase {
             "YAML");
 
     checkExpectedGeneratedResources();
+  }
+
+  @Test
+  public void importPropertiesParallel() throws Exception {
+
+    Repository repository = createTestRepoUsingRepoService();
+
+    getL10nJCommander()
+        .run(
+            "push",
+            "-r",
+            repository.getName(),
+            "-s",
+            getInputResourcesTestDir("source").getAbsolutePath());
+
+    getL10nJCommander()
+        .run(
+            "import",
+            "-r",
+            repository.getName(),
+            "-s",
+            getInputResourcesTestDir("source").getAbsolutePath(),
+            "-t",
+            getInputResourcesTestDir("translations").getAbsolutePath(),
+            "--parallel");
+
+    getL10nJCommander()
+        .run(
+            "pull",
+            "-r",
+            repository.getName(),
+            "-s",
+            getInputResourcesTestDir("source").getAbsolutePath(),
+            "-t",
+            getTargetTestDir().getAbsolutePath());
+
+    checkExpectedGeneratedResources();
+  }
+
+  /**
+   * The test repository has fr-CA as a child locale of fr-FR, and fr-CA is not fully translated.
+   * The second import changes the fr-FR translation and keeps the old text in the fr-CA file.
+   *
+   * <p>The sequential import imports fr-FR first, then the old fr-CA text is different from its
+   * parent and fr-CA gets its own translation. If fr-CA was imported first, the old text would be
+   * the same as its parent and fr-CA would not get its own translation.
+   *
+   * <p>The parallel import must give the same result as the sequential import: both are pulled and
+   * compared with the same expected files.
+   */
+  @Test
+  public void importParallelImportsParentLocaleBeforeChildLocale() throws Exception {
+    importInitialThenUpdatedTranslations("sequential", false);
+    importInitialThenUpdatedTranslations("parallel", true);
+    checkExpectedGeneratedResources();
+  }
+
+  void importInitialThenUpdatedTranslations(String name, boolean parallel) throws Exception {
+    Repository repository = createTestRepoUsingRepoService(name, false);
+    String sourceDir = getInputResourcesTestDir("source").getAbsolutePath();
+
+    getL10nJCommander().run("push", "-r", repository.getName(), "-s", sourceDir);
+
+    getL10nJCommander()
+        .run(
+            "import",
+            "-r",
+            repository.getName(),
+            "-s",
+            sourceDir,
+            "-t",
+            getInputResourcesTestDir("translations-initial").getAbsolutePath());
+
+    List<String> importUpdated =
+        new ArrayList<>(
+            List.of(
+                "import",
+                "-r",
+                repository.getName(),
+                "-s",
+                sourceDir,
+                "-t",
+                getInputResourcesTestDir("translations-updated").getAbsolutePath()));
+    if (parallel) {
+      importUpdated.add("--parallel");
+    }
+    getL10nJCommander().run(importUpdated.toArray(new String[0]));
+
+    getL10nJCommander()
+        .run(
+            "pull",
+            "-r",
+            repository.getName(),
+            "-s",
+            sourceDir,
+            "-t",
+            getTargetTestDir(name).getAbsolutePath());
   }
 }
