@@ -23,6 +23,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -32,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClientException;
 
 /**
  * @author jaurambault
@@ -129,7 +131,6 @@ public class ImportLocalizedAssetCommand extends Command {
   ImportLocalizedAssetBody.StatusForEqualTargetEnum statusForEqualTarget =
       ImportLocalizedAssetBody.StatusForEqualTargetEnum.APPROVED;
 
-  /** Maximum number of import jobs that run at the same time with {@code --parallel}. */
   static final int PARALLEL_IMPORTS = 10;
 
   @Parameter(
@@ -196,12 +197,6 @@ public class ImportLocalizedAssetCommand extends Command {
     commandHelper.waitForPollableTask(sendImportRequest(fileMatch, locale));
   }
 
-  /**
-   * Sends a localized file to the server. The server imports it in a background job: this method
-   * does not wait for the job.
-   *
-   * @return the id of the pollable task of the import job
-   */
   Long sendImportRequest(FileMatch fileMatch, LocaleRepository locale) throws CommandException {
     try {
       logger.info("Importing for locale: {}", locale.getBcp47Tag());
@@ -240,57 +235,88 @@ public class ImportLocalizedAssetCommand extends Command {
     }
   }
 
-  /**
-   * Imports the localized files with up to {@link #PARALLEL_IMPORTS} import jobs running at the
-   * same time. The CLI uses no threads: the server runs each import in a background job, the CLI
-   * only sends the requests and waits for the jobs.
-   *
-   * <p>The import of a child locale compares the translations with the current translations of its
-   * parent locale. To get the same result as the sequential import (that imports parent locales
-   * first), the locales are imported level by level (see {@link #getLocaleLevels()}): all the
-   * imports of a level finish before the next level starts. Files have no ordering constraint: the
-   * import of a file only uses the text units of its own asset.
-   */
   void importInParallel(List<FileMatch> sourceFileMatches) throws CommandException {
-    for (List<LocaleRepository> localeLevel : getLocaleLevels()) {
-      Deque<Long> runningPollableTaskIds = new ArrayDeque<>();
+    Map<LocaleRepository, LocaleRepository> parentLocales = getParentLocales();
+    Map<LocaleImport, String> failedImports = new LinkedHashMap<>();
+
+    for (List<LocaleRepository> localeLevel : getLocaleLevels(parentLocales)) {
+      Deque<ImportJob> runningImports = new ArrayDeque<>();
 
       for (FileMatch sourceFileMatch : sourceFileMatches) {
         for (LocaleRepository locale : localeLevel) {
-          if (runningPollableTaskIds.size() == PARALLEL_IMPORTS) {
-            commandHelper.waitForPollableTaskSilencedOutput(runningPollableTaskIds.poll());
+          LocaleImport localeImport = new LocaleImport(sourceFileMatch, locale);
+          LocaleImport parentImport = new LocaleImport(sourceFileMatch, parentLocales.get(locale));
+
+          if (failedImports.containsKey(parentImport)) {
+            failedImports.put(localeImport, "skipped, the parent locale import failed");
+            continue;
           }
-          runningPollableTaskIds.add(sendImportRequest(sourceFileMatch, locale));
+
+          if (runningImports.size() == PARALLEL_IMPORTS) {
+            waitForImport(runningImports.poll(), failedImports);
+          }
+          runningImports.add(
+              new ImportJob(localeImport, sendImportRequest(sourceFileMatch, locale)));
         }
       }
 
-      for (Long pollableTaskId : runningPollableTaskIds) {
-        commandHelper.waitForPollableTaskSilencedOutput(pollableTaskId);
+      for (ImportJob importJob : runningImports) {
+        waitForImport(importJob, failedImports);
       }
+    }
+
+    if (!failedImports.isEmpty()) {
+      printFailedImports(failedImports);
+      throw new CommandException(failedImports.size() + " import(s) failed or were skipped");
     }
   }
 
-  /**
-   * Groups the locales to import by their depth in the repository locale tree: first the locales
-   * whose parent is the root locale, then their child locales, etc. Inside a level, the order of
-   * {@link #getLocalesForImport()} is kept.
-   */
-  List<List<LocaleRepository>> getLocaleLevels() {
-    Map<Long, Long> parentLocaleIdByLocaleId = new HashMap<>();
+  void waitForImport(ImportJob importJob, Map<LocaleImport, String> failedImports) {
+    try {
+      commandHelper.waitForPollableTaskSilencedOutput(importJob.pollableTaskId());
+    } catch (CommandException | RestClientException e) {
+      logger.error("Import job {} failed", importJob.pollableTaskId(), e);
+      failedImports.put(
+          importJob.localeImport(), "import job " + importJob.pollableTaskId() + " failed");
+    }
+  }
+
+  void printFailedImports(Map<LocaleImport, String> failedImports) throws CommandException {
+    consoleWriter.newLine().fg(Ansi.Color.RED).a("Failed imports:").println();
+    for (Map.Entry<LocaleImport, String> failedImport : failedImports.entrySet()) {
+      LocaleImport localeImport = failedImport.getKey();
+      consoleWriter
+          .a(" - ")
+          .a(getTargetPath(localeImport.fileMatch(), localeImport.locale()).toString())
+          .a(": ")
+          .a(failedImport.getValue())
+          .println();
+    }
+  }
+
+  record LocaleImport(FileMatch fileMatch, LocaleRepository locale) {}
+
+  record ImportJob(LocaleImport localeImport, Long pollableTaskId) {}
+
+  Map<LocaleRepository, LocaleRepository> getParentLocales() {
+    Map<LocaleRepository, LocaleRepository> parentLocales = new HashMap<>();
     for (RepositoryLocaleRepository repositoryLocale : repository.getRepositoryLocales()) {
       RepositoryLocaleRepository parentLocale = repositoryLocale.getParentLocale();
-      parentLocaleIdByLocaleId.put(
-          repositoryLocale.getLocale().getId(),
-          parentLocale == null ? null : parentLocale.getLocale().getId());
+      parentLocales.put(
+          repositoryLocale.getLocale(), parentLocale == null ? null : parentLocale.getLocale());
     }
+    return parentLocales;
+  }
 
+  List<List<LocaleRepository>> getLocaleLevels(
+      Map<LocaleRepository, LocaleRepository> parentLocales) {
     Map<Integer, List<LocaleRepository>> localesByDepth = new TreeMap<>();
     for (LocaleRepository locale : getLocalesForImport()) {
       int depth = 0;
-      Long parentLocaleId = parentLocaleIdByLocaleId.get(locale.getId());
-      while (parentLocaleId != null) {
+      LocaleRepository parentLocale = parentLocales.get(locale);
+      while (parentLocale != null) {
         depth++;
-        parentLocaleId = parentLocaleIdByLocaleId.get(parentLocaleId);
+        parentLocale = parentLocales.get(parentLocale);
       }
       localesByDepth.computeIfAbsent(depth, d -> new ArrayList<>()).add(locale);
     }
