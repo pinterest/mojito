@@ -1087,15 +1087,6 @@ public class ImportLocalizedAssetCommandTest extends CLITestBase {
     checkExpectedGeneratedResources();
   }
 
-  /**
-   * The test repository has fr-CA as a child locale of fr-FR, and fr-CA is not fully translated.
-   * The second import changes the fr-FR translation and keeps the old text in the fr-CA file.
-   *
-   * <p>If fr-FR is imported first, the old fr-CA text is different from its parent, and fr-CA gets
-   * its own translation (the expected result, same as the sequential import). If fr-CA is imported
-   * first, the old text is the same as its parent, fr-CA gets no translation and inherits the new
-   * fr-FR text.
-   */
   @Test
   public void importParallelImportsParentLocaleBeforeChildLocale() throws Exception {
     Repository repository = createTestRepoUsingRepoService();
