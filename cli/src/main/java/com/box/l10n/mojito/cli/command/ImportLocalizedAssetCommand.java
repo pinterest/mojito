@@ -275,7 +275,6 @@ public class ImportLocalizedAssetCommand extends Command {
     try {
       commandHelper.waitForPollableTaskSilencedOutput(importJob.pollableTaskId());
     } catch (CommandException | RestClientException e) {
-      logger.error("Import job {} failed", importJob.pollableTaskId(), e);
       failedImports.put(
           importJob.localeImport(), "import job " + importJob.pollableTaskId() + " failed");
     }
