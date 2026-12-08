@@ -38,6 +38,7 @@ import com.box.l10n.mojito.service.asset.FilterOptionsMd5Builder;
 import com.box.l10n.mojito.service.assetTextUnit.AssetTextUnitRepository;
 import com.box.l10n.mojito.service.assetcontent.AssetContentService;
 import com.box.l10n.mojito.service.blobstorage.StructuredBlobStorage;
+import com.box.l10n.mojito.service.branch.BranchGitInfoService;
 import com.box.l10n.mojito.service.branch.BranchRepository;
 import com.box.l10n.mojito.service.leveraging.LeveragerByTmTextUnit;
 import com.box.l10n.mojito.service.locale.LocaleService;
@@ -176,6 +177,8 @@ public class AssetExtractionService {
 
   @Autowired TMTextUnitToBranchRepository tmTextUnitToBranchRepository;
 
+  @Autowired BranchGitInfoService branchGitInfoService;
+
   private RepositoryStatisticsJobScheduler repositoryStatisticsJobScheduler;
 
   @Value("${l10n.assetExtraction.quartz.schedulerName:" + DEFAULT_SCHEDULER_NAME + "}")
@@ -222,8 +225,11 @@ public class AssetExtractionService {
 
     updateTextUnitsToBranch(createdTextUnitsResult.getCreatedTextUnits(), assetContent.getBranch());
 
-    updateLastSuccessfulAssetExtraction(
-        asset, createdTextUnitsResult.getUpdatedState(), currentTask);
+    ImmutableSet<String> branchNamesThatLostTextUnits =
+        updateLastSuccessfulAssetExtraction(
+            asset, createdTextUnitsResult.getUpdatedState(), currentTask);
+    branchGitInfoService.deleteGitCommitsOfBranchesWithoutTextUnits(
+        asset.getRepository().getId(), branchNamesThatLostTextUnits);
     updatePushRun(asset, createdTextUnitsResult.getUpdatedState(), pushRunId, currentTask);
     performLeveraging(createdTextUnitsResult.getLeveragingMatches(), currentTask);
     if (aiTranslationService != null) {
@@ -233,15 +239,37 @@ public class AssetExtractionService {
     return new PollableFutureTaskResult<>(asset);
   }
 
+  /**
+   * Merges the state into the asset's merged extraction.
+   *
+   * @return names of the branches that owned text units that another branch owns after the merge.
+   *     The branch without a name is not included
+   */
   @Pollable(message = "Updating merged asset text units")
-  void updateLastSuccessfulAssetExtraction(
+  ImmutableSet<String> updateLastSuccessfulAssetExtraction(
       Asset asset, MultiBranchState currentState, @ParentTask PollableTask currentTask) {
     logger.trace(
         "Make sure we have a last successful extraction in the Asset (legacy support edge case)");
     AssetExtraction lastSuccessfulAssetExtraction = getOrCreateLastSuccessfulAssetExtraction(asset);
-    MultiBranchState lastSuccessfulMultiBranchState =
+    return toEntityBranchNames(
         updateAssetExtractionWithState(
-            lastSuccessfulAssetExtraction.getId(), currentState, AssetContentMd5s.of());
+                lastSuccessfulAssetExtraction.getId(), currentState, AssetContentMd5s.of())
+            .localBranchNamesThatLostTextUnits());
+  }
+
+  /**
+   * Converts local branch names to {@link com.box.l10n.mojito.entity.Branch} names.
+   *
+   * <p>The branch without a name is left out: its entity name is {@code null} and it never has a
+   * stored commit.
+   *
+   * @param localBranchNames branch names as used in a {@link MultiBranchState}
+   */
+  ImmutableSet<String> toEntityBranchNames(ImmutableSet<String> localBranchNames) {
+    return localBranchNames.stream()
+        .map(localBranchToEntityBranchConverter::localBranchNameToEntityBranchName)
+        .filter(Objects::nonNull)
+        .collect(ImmutableSet.toImmutableSet());
   }
 
   @Pollable(message = "Updating branch asset text units")
@@ -291,7 +319,17 @@ public class AssetExtractionService {
     aiTranslationService.createPendingMTEntitiesInBatches(repositoryId, tmTextUnitIds);
   }
 
-  MultiBranchState updateAssetExtractionWithState(
+  /**
+   * Result of merging a state into an asset extraction.
+   *
+   * @param state the merged state
+   * @param localBranchNamesThatLostTextUnits local names of the branches that owned, before the
+   *     merge, text units that a different branch owns after it
+   */
+  record UpdateAssetExtractionResult(
+      MultiBranchState state, ImmutableSet<String> localBranchNamesThatLostTextUnits) {}
+
+  UpdateAssetExtractionResult updateAssetExtractionWithState(
       Long assetExtractionId, MultiBranchState currentState, AssetContentMd5s assetContentMd5s) {
     return retryTemplate.execute(
         context -> {
@@ -356,8 +394,43 @@ public class AssetExtractionService {
           // We could have a cleanup job for those cases.
           multiBranchStateService.deleteMultiBranchStateForAssetExtractionId(
               assetExtractionId, assetExtractionVersionForDelete);
-          return updatedMergedState;
+
+          // Computed from the attempt that committed, not from attempts discarded by a retry
+          return new UpdateAssetExtractionResult(
+              updatedMergedState,
+              getLocalBranchNamesThatLostTextUnits(baseState, modifications.getUpdated()));
         });
+  }
+
+  /**
+   * Gives the branches that owned text units in the base state that another branch owns in the
+   * updated state. Text units whose owner is unchanged, for example because only their usages
+   * changed, are ignored.
+   *
+   * @param base the state before the merge
+   * @param updated text units used both before and after the merge, as they are after it (see
+   *     {@link #getModifications(MultiBranchState, MultiBranchState)})
+   * @return local names of the previous owners
+   */
+  ImmutableSet<String> getLocalBranchNamesThatLostTextUnits(
+      MultiBranchState base, ImmutableSet<BranchStateTextUnit> updated) {
+
+    ImmutableMap<String, String> currentOwnerByMd5 =
+        updated.stream()
+            .collect(
+                ImmutableMap.toImmutableMap(
+                    BranchStateTextUnit::getMd5, bstu -> getFirstBranchDataEntry(bstu).getKey()));
+
+    return base.getBranchStateTextUnits().stream()
+        .filter(bstu -> currentOwnerByMd5.containsKey(bstu.getMd5()))
+        .filter(bstu -> !bstu.getBranchNameToBranchDatas().isEmpty())
+        .filter(
+            bstu ->
+                !getFirstBranchDataEntry(bstu)
+                    .getKey()
+                    .equals(currentOwnerByMd5.get(bstu.getMd5())))
+        .map(bstu -> getFirstBranchDataEntry(bstu).getKey())
+        .collect(ImmutableSet.toImmutableSet());
   }
 
   /**
