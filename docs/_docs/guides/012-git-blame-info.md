@@ -104,5 +104,9 @@ mojito extraction-diff -c current -b base -p MyRepo -pb branchName -pbc branchOw
   the latest commit of the pull request.
 - No commit is stored for the primary branch (`master`). Strings owned by it link to the default branch.
 - Deleting a branch removes its commit.
+- A branch's commit is removed once the branch no longer owns any string in the repository, for example after its pull
+  request is merged and the primary branch is pushed with the same strings. Its strings are then owned by the primary
+  branch and link to the default branch, where they now exist. A branch that still owns a string in any asset keeps its
+  commit, and strings in deleted assets don't count.
 
 Templates without `${gitRef}` render as before, so existing configurations don't need to change.
