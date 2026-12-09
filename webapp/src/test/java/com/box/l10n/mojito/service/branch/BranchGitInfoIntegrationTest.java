@@ -9,8 +9,10 @@ import com.box.l10n.mojito.entity.Asset;
 import com.box.l10n.mojito.entity.Branch;
 import com.box.l10n.mojito.entity.BranchGitInfo;
 import com.box.l10n.mojito.entity.Repository;
+import com.box.l10n.mojito.service.asset.AssetRepository;
 import com.box.l10n.mojito.service.asset.AssetService;
 import com.box.l10n.mojito.service.assetExtraction.ServiceTestBase;
+import com.box.l10n.mojito.service.assetTextUnit.AssetTextUnitRepository;
 import com.box.l10n.mojito.service.gitblame.GitBlameService;
 import com.box.l10n.mojito.service.gitblame.GitBlameWithUsage;
 import com.box.l10n.mojito.service.pollableTask.PollableFuture;
@@ -18,6 +20,7 @@ import com.box.l10n.mojito.service.pollableTask.PollableTaskService;
 import com.box.l10n.mojito.service.repository.RepositoryService;
 import com.box.l10n.mojito.service.tm.search.TextUnitSearcherParameters;
 import com.box.l10n.mojito.test.TestIdWatcher;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -26,6 +29,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 
 /**
  * End-to-end behavior of the branch Git commit: saved by a push, returned by the Git blame API, and
@@ -49,6 +53,10 @@ public class BranchGitInfoIntegrationTest extends ServiceTestBase {
   @Autowired RepositoryService repositoryService;
 
   @Autowired AssetService assetService;
+
+  @Autowired AssetRepository assetRepository;
+
+  @Autowired AssetTextUnitRepository assetTextUnitRepository;
 
   @Autowired BranchService branchService;
 
@@ -112,6 +120,11 @@ public class BranchGitInfoIntegrationTest extends ServiceTestBase {
     return branchGitInfoRepository
         .findByBranch(branch(branchName))
         .map(BranchGitInfo::getGitCommit);
+  }
+
+  List<Long> assetTextUnitIdsInMergedExtractions(String branchName) {
+    return assetTextUnitRepository.findIdsInLastSuccessfulAssetExtractionsByBranchId(
+        branch(branchName).getId(), PageRequest.of(0, 10));
   }
 
   Map<String, GitBlameWithUsage> gitBlameByTextUnitName() {
@@ -246,5 +259,77 @@ public class BranchGitInfoIntegrationTest extends ServiceTestBase {
     assertFalse(branch(PR_BRANCH).getDeleted());
     assertEquals(Optional.of(SHA_2), storedGitCommit(PR_BRANCH));
     assertEquals(SHA_2, gitBlameByTextUnitName().get("a").getBranchGitCommit());
+  }
+
+  @Test
+  public void primaryBranchTakingOverAllTextUnitsDeletesRow() throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1"), PR_BRANCH, SHA_1);
+    assertFalse(assetTextUnitIdsInMergedExtractions(PR_BRANCH).isEmpty());
+
+    push(ASSET_1, pot("a", "master.js:1"), "master", null);
+
+    assertTrue(assetTextUnitIdsInMergedExtractions(PR_BRANCH).isEmpty());
+    assertEquals(Optional.empty(), storedGitCommit(PR_BRANCH));
+    assertNull(gitBlameByTextUnitName().get("a").getBranchGitCommit());
+  }
+
+  @Test
+  public void primaryBranchTakingOverSomeTextUnitsKeepsRow() throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1", "b", "pr.js:2"), PR_BRANCH, SHA_1);
+
+    push(ASSET_1, pot("a", "master.js:1"), "master", null);
+
+    assertEquals(Optional.of(SHA_1), storedGitCommit(PR_BRANCH));
+    GitBlameWithUsage fromPr = gitBlameByTextUnitName().get("b");
+    assertEquals(branch(PR_BRANCH).getId(), fromPr.getBranch().getId());
+    assertEquals(SHA_1, fromPr.getBranchGitCommit());
+  }
+
+  @Test
+  public void branchOwningTextUnitsInAnotherAssetKeepsRow() throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1"), PR_BRANCH, SHA_1);
+    push(ASSET_2, pot("b", "pr.js:2"), PR_BRANCH, SHA_1);
+
+    push(ASSET_1, pot("a", "master.js:1"), "master", null);
+
+    assertEquals(Optional.of(SHA_1), storedGitCommit(PR_BRANCH));
+  }
+
+  @Test
+  public void textUnitsOfDeletedAssetDoNotKeepRow() throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1"), PR_BRANCH, SHA_1);
+    Asset asset2 = push(ASSET_2, pot("b", "pr.js:2"), PR_BRANCH, SHA_1);
+    assetService.deleteAsset(assetRepository.findById(asset2.getId()).get());
+
+    push(ASSET_1, pot("a", "master.js:1"), "master", null);
+
+    assertEquals(Optional.empty(), storedGitCommit(PR_BRANCH));
+  }
+
+  @Test
+  public void lowerPriorityBranchAddingUsagesKeepsRowOfOwner() throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1"), PR_BRANCH, SHA_1);
+
+    push(ASSET_1, pot("a", "pr2.js:1"), "owner/repository/pull/2", SHA_2);
+
+    assertEquals(Optional.of(SHA_1), storedGitCommit(PR_BRANCH));
+    assertEquals(branch(PR_BRANCH).getId(), gitBlameByTextUnitName().get("a").getBranch().getId());
+  }
+
+  @Test
+  public void findBranchIdsByRepositoryIdAndBranchNameInReturnsOnlyBranchesWithRowInRepository()
+      throws Exception {
+    push(ASSET_1, pot("a", "pr.js:1"), PR_BRANCH, SHA_1);
+    push(ASSET_1, pot("b", "other.js:1"), "other", null);
+
+    Repository otherRepository =
+        repositoryService.createRepository(testIdWatcher.getEntityName("otherRepository"));
+    branchService.getUndeletedOrCreateBranch(otherRepository, PR_BRANCH, null, null, null, SHA_2);
+
+    List<Long> branchIds =
+        branchGitInfoRepository.findBranchIdsByRepositoryIdAndBranchNameIn(
+            repository.getId(), List.of(PR_BRANCH, "other", "missing"));
+
+    assertEquals(List.of(branch(PR_BRANCH).getId()), branchIds);
   }
 }

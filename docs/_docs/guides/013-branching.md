@@ -134,7 +134,8 @@ mojito extraction-diff -c current -b base -p MyRepo -pb branchName -pbc branchOw
 ```
 
 Location links in the workbench can then open the pull request's version of the file instead of the default branch,
-where the string doesn't exist yet. See [location links]({{ site.url }}/docs/guides/git-blame-info/#location-links).
+where the string doesn't exist yet. Once the pull request is merged and the primary branch takes over its strings, the
+links go back to the default branch. See [location links]({{ site.url }}/docs/guides/git-blame-info/#location-links).
 
 ### Slack integration
 
