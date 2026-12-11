@@ -183,6 +183,25 @@ public class GithubReviewCommentService {
         .toList();
   }
 
+  /**
+   * Returns the locations to comment on for every text unit added with a given name; the same name
+   * can be added in several assets.
+   */
+  private List<UsageLocation> getUsageLocations(
+      List<AssetExtractorTextUnit> assetExtractorTextUnits,
+      Map<String, Set<Integer>> githubModifiedLines,
+      String repoName,
+      String prefixToRemoveFromFileUris) {
+    return assetExtractorTextUnits.stream()
+        .filter(textUnit -> hasUsages(textUnit) || hasDeclarationLocation(textUnit))
+        .flatMap(
+            textUnit ->
+                getUsageLocations(
+                    textUnit, githubModifiedLines, repoName, prefixToRemoveFromFileUris)
+                    .stream())
+        .toList();
+  }
+
   private String formatReviewCommentBody(String checkName, ResultLevel level, String message) {
     String icon = level == ResultLevel.ERROR ? "🛑" : "⚠️";
     String levelText = level == ResultLevel.ERROR ? "Error" : "Warning";
@@ -197,6 +216,10 @@ public class GithubReviewCommentService {
    * known. Usages pointing at a file that has no line modified in the PR are discarded, as are
    * usages that do not point at a change made in the PR. The comments that are kept are reported on
    * a modified line (see {@link #getCommentLineNumber}).
+   *
+   * <p>Check failures are keyed by text unit name, and the same name can be added in several assets
+   * (e.g. a string declared in the {@code strings.xml} of two Android modules). A failure is
+   * commented on for every text unit added with its name.
    *
    * @param cliCheckerFailures List of check failures from CLI checkers
    * @param assetExtractionDiffs List of asset extraction diffs containing text units with usages
@@ -213,10 +236,10 @@ public class GithubReviewCommentService {
       String prefixToRemoveFromFileUris) {
 
     List<GithubClient.ReviewComment> reviewComments = new ArrayList<>();
-    Map<String, AssetExtractorTextUnit> nameToAssetTextUnitMap =
+    Map<String, List<AssetExtractorTextUnit>> nameToAssetTextUnits =
         assetExtractionDiffs.stream()
             .flatMap(diff -> diff.getAddedTextunits().stream())
-            .collect(Collectors.toMap(AssetExtractorTextUnit::getName, x -> x));
+            .collect(Collectors.groupingBy(AssetExtractorTextUnit::getName));
 
     for (CliCheckResult checkFailure : cliCheckerFailures) {
       ResultLevel resultLevel = checkFailure.isHardFail() ? ResultLevel.ERROR : ResultLevel.WARNING;
@@ -225,27 +248,21 @@ public class GithubReviewCommentService {
       for (Map.Entry<String, CliCheckResult.CheckFailure> entry :
           checkFailure.getNameToFailuresMap().entrySet()) {
 
-        String source = entry.getKey();
-        CliCheckResult.CheckFailure resultCheckFailure = entry.getValue();
-        AssetExtractorTextUnit assetExtractorTextUnit = nameToAssetTextUnitMap.get(source);
+        String commentBody =
+            formatReviewCommentBody(
+                checkDisplayName, resultLevel, entry.getValue().failureMessage());
 
-        if (hasUsages(assetExtractorTextUnit) || hasDeclarationLocation(assetExtractorTextUnit)) {
-          List<UsageLocation> usageLocations =
-              getUsageLocations(
-                  assetExtractorTextUnit,
-                  githubModifiedLines,
-                  repoName,
-                  prefixToRemoveFromFileUris);
-
-          for (UsageLocation location : usageLocations) {
-            String commentBody =
-                formatReviewCommentBody(
-                    checkDisplayName, resultLevel, resultCheckFailure.failureMessage());
-            reviewComments.add(
-                new GithubClient.ReviewComment(
-                    commentBody, location.getFilePath(), location.getLineNumber()));
-          }
-        }
+        getUsageLocations(
+                nameToAssetTextUnits.getOrDefault(entry.getKey(), List.of()),
+                githubModifiedLines,
+                repoName,
+                prefixToRemoveFromFileUris)
+            .stream()
+            .map(
+                location ->
+                    new GithubClient.ReviewComment(
+                        commentBody, location.getFilePath(), location.getLineNumber()))
+            .forEach(reviewComments::add);
       }
     }
 
