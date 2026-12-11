@@ -1,6 +1,7 @@
 package com.box.l10n.mojito.cli.command.utils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 import com.box.l10n.mojito.cli.command.checks.CheckerRuleId;
 import com.box.l10n.mojito.cli.command.checks.CliCheckResult;
@@ -658,5 +659,45 @@ class GithubReviewCommentServiceTest {
     assertThat(reviewComments).hasSize(1);
     assertThat(reviewComments.getFirst().getPath()).isEqualTo("file1.java");
     assertThat(reviewComments.getFirst().getLine()).isEqualTo(10);
+  }
+
+  @Test
+  void generateReviewComments_sameNameAddedInTwoAssets_commentsOnEachDeclaration() {
+    // Arrange
+    GithubReviewCommentService service = createService(DEFAULT_LINE_ERROR_ALLOWANCE);
+
+    AssetExtractorTextUnit libraryTextUnit = createAssetExtractorTextUnit("eyebrow", null);
+    libraryTextUnit.setDeclarationLocation("library/src/main/res/values/strings.xml:4");
+
+    AssetExtractorTextUnit featureTextUnit = createAssetExtractorTextUnit("eyebrow", null);
+    featureTextUnit.setDeclarationLocation("feature/src/main/res/values/strings.xml:7");
+
+    CliCheckResult checkResult =
+        createCliCheckResult(
+            true,
+            "TestCheck",
+            createFieldFailures(
+                "eyebrow", CheckerRuleId.EMPTY_PLACEHOLDER_COMMENT, "Failure message"));
+
+    Map<String, Set<Integer>> githubModifiedLines =
+        Map.of(
+            "library/src/main/res/values/strings.xml", Set.of(4),
+            "feature/src/main/res/values/strings.xml", Set.of(7));
+
+    // Act
+    List<GithubClient.ReviewComment> reviewComments =
+        service.generateReviewComments(
+            List.of(checkResult),
+            List.of(createDiff(libraryTextUnit), createDiff(featureTextUnit)),
+            githubModifiedLines,
+            "repoName",
+            "");
+
+    // Assert
+    assertThat(reviewComments)
+        .extracting(GithubClient.ReviewComment::getPath, GithubClient.ReviewComment::getLine)
+        .containsExactlyInAnyOrder(
+            tuple("library/src/main/res/values/strings.xml", 4),
+            tuple("feature/src/main/res/values/strings.xml", 7));
   }
 }
