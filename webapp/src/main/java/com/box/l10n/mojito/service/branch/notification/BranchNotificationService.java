@@ -329,8 +329,8 @@ public class BranchNotificationService {
     } catch (BranchNotificationMessageSenderException mse) {
       logger.error(
           "Can't send new message with notifier: {} for branch: {}",
+          branchNotificationMessageSender.getId(),
           branch.getName(),
-          branchNotificationMessageSender.getClass().getName(),
           mse);
       throw new RuntimeException(mse);
     }

@@ -56,7 +56,9 @@ public class SlackClient {
 
     if (!postForObject.getOk()) {
       String msg =
-          MessageFormat.format("Cannot post message in chat: {0}", postForObject.getError());
+          MessageFormat.format(
+              "Cannot post message in chat: {0} (channel: {1})",
+              postForObject.getError(), message.getChannel());
       logger.debug(msg);
       throw new SlackClientException(msg);
     }
