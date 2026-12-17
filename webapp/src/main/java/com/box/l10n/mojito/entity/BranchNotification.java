@@ -57,6 +57,13 @@ public class BranchNotification extends BaseEntity {
   @Column(name = "notifier_id")
   String notifierId;
 
+  /**
+   * Reason the notification can't be delivered (e.g. Slack "channel_not_found"). When set, no more
+   * messages are sent for this branch and notifier.
+   */
+  @Column(name = "undeliverable_reason")
+  String undeliverableReason;
+
   public Branch getBranch() {
     return branch;
   }
@@ -127,5 +134,13 @@ public class BranchNotification extends BaseEntity {
 
   public void setNotifierId(String notifierId) {
     this.notifierId = notifierId;
+  }
+
+  public String getUndeliverableReason() {
+    return undeliverableReason;
+  }
+
+  public void setUndeliverableReason(String undeliverableReason) {
+    this.undeliverableReason = undeliverableReason;
   }
 }

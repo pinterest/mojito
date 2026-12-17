@@ -58,7 +58,7 @@ public class SlackClient {
       String msg =
           MessageFormat.format("Cannot post message in chat: {0}", postForObject.getError());
       logger.debug(msg);
-      throw new SlackClientException(msg);
+      throw new SlackClientException(msg, postForObject.getError());
     }
 
     return postForObject;
@@ -85,7 +85,7 @@ public class SlackClient {
           MessageFormat.format(
               "Cannot lookup user by email: {0} ({1})", email, userResponse.getError());
       logger.debug(msg);
-      throw new SlackClientException(msg);
+      throw new SlackClientException(msg, userResponse.getError());
     }
 
     return userResponse.getUser();
@@ -108,7 +108,7 @@ public class SlackClient {
       String msg =
           MessageFormat.format("Cannot open instant message: {0}", imOpenResponse.getError());
       logger.debug(msg);
-      throw new SlackClientException(msg);
+      throw new SlackClientException(msg, imOpenResponse.getError());
     }
 
     return imOpenResponse.getChannel();

@@ -4,6 +4,7 @@ import static org.slf4j.LoggerFactory.getLogger;
 
 import com.box.l10n.mojito.service.branch.notification.BranchNotificationMessageSender;
 import com.box.l10n.mojito.service.branch.notification.BranchNotificationMessageSenderException;
+import com.box.l10n.mojito.service.branch.notification.BranchNotificationRecipientUnreachableException;
 import com.box.l10n.mojito.slack.SlackClient;
 import com.box.l10n.mojito.slack.SlackClientException;
 import com.box.l10n.mojito.slack.request.Message;
@@ -11,6 +12,7 @@ import com.box.l10n.mojito.slack.response.ChatPostMessageResponse;
 import com.box.l10n.mojito.thirdpartynotification.slack.SlackChannels;
 import com.google.common.base.Preconditions;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 
@@ -18,6 +20,32 @@ public class BranchNotificationMessageSenderSlack implements BranchNotificationM
 
   /** logger */
   static Logger logger = getLogger(BranchNotificationMessageSenderSlack.class);
+
+  /**
+   * Slack API error codes meaning the message recipient doesn't exist or can't be messaged. Codes
+   * are taken from the "Errors" section of each method called by {@link SlackClient}:
+   *
+   * <ul>
+   *   <li>chat.postMessage: https://docs.slack.dev/reference/methods/chat.postMessage
+   *   <li>users.lookupByEmail: https://docs.slack.dev/reference/methods/users.lookupByEmail
+   *   <li>conversations.open: https://docs.slack.dev/reference/methods/conversations.open
+   * </ul>
+   *
+   * <p>Errors pointing at the bot or workspace setup (e.g. "not_in_channel", "no_permission",
+   * "restricted_action") are deliberately excluded so they keep failing the job.
+   */
+  static final Set<String> RECIPIENT_UNREACHABLE_ERRORS =
+      Set.of(
+          // chat.postMessage
+          "channel_not_found",
+          "is_archived",
+          "messages_tab_disabled",
+          // users.lookupByEmail (also returned for deactivated users)
+          "users_not_found",
+          // conversations.open
+          "user_not_found",
+          "user_disabled",
+          "user_not_visible");
 
   String id;
 
@@ -69,7 +97,7 @@ public class BranchNotificationMessageSenderSlack implements BranchNotificationM
       ChatPostMessageResponse chatPostMessageResponse = slackClient.sendInstantMessage(message);
       return chatPostMessageResponse.getTs();
     } catch (SlackClientException sce) {
-      throw new BranchNotificationMessageSenderException(sce);
+      throw toSenderException(sce);
     }
   }
 
@@ -95,7 +123,7 @@ public class BranchNotificationMessageSenderSlack implements BranchNotificationM
       ChatPostMessageResponse chatPostMessageResponse = slackClient.sendInstantMessage(message);
       return chatPostMessageResponse.getTs();
     } catch (SlackClientException sce) {
-      throw new BranchNotificationMessageSenderException(sce);
+      throw toSenderException(sce);
     }
   }
 
@@ -116,7 +144,7 @@ public class BranchNotificationMessageSenderSlack implements BranchNotificationM
 
       ChatPostMessageResponse chatPostMessageResponse = slackClient.sendInstantMessage(message);
     } catch (SlackClientException sce) {
-      throw new BranchNotificationMessageSenderException(sce);
+      throw toSenderException(sce);
     }
   }
 
@@ -134,8 +162,23 @@ public class BranchNotificationMessageSenderSlack implements BranchNotificationM
 
       ChatPostMessageResponse chatPostMessageResponse = slackClient.sendInstantMessage(message);
     } catch (SlackClientException sce) {
-      throw new BranchNotificationMessageSenderException(sce);
+      throw toSenderException(sce);
     }
+  }
+
+  /**
+   * Maps a {@link SlackClientException} to the exception reported to the notification service.
+   *
+   * <p>Slack errors meaning the recipient can't be reached (unknown or deactivated user, handle
+   * that doesn't resolve) are thrown as {@link BranchNotificationRecipientUnreachableException}.
+   * Any other error, including configuration problems such as "missing_scope" or "invalid_auth", is
+   * returned as a {@link BranchNotificationMessageSenderException} so it fails the job.
+   */
+  BranchNotificationMessageSenderException toSenderException(SlackClientException sce) {
+    if (sce.getError() != null && RECIPIENT_UNREACHABLE_ERRORS.contains(sce.getError())) {
+      throw new BranchNotificationRecipientUnreachableException(sce.getError(), sce);
+    }
+    return new BranchNotificationMessageSenderException(sce);
   }
 
   @Override
