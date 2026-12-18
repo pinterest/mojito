@@ -183,19 +183,71 @@ public class BranchNotificationService {
         notifierId);
     BranchNotification branchNotification = getOrCreateBranchNotification(branch, notifierId);
 
-    if (shouldSendNewMessage(branchNotification, branchNotificationInfo)) {
-      sendNewMessage(
-          branchNotificationMessageSender, branch, branchNotification, branchNotificationInfo);
-      meterRegistry.counter("branchNotificationJob.sendNotification", "type", "new").increment();
-      scheduleMissingScreenshotNotificationsForBranch(branch, notifierId);
-    } else if (shouldSendUpdatedMessage(branchNotification, branchNotificationInfo)) {
-      sendUpdatedMessage(
-          branchNotificationMessageSender, branch, branchNotification, branchNotificationInfo);
-      meterRegistry.counter("branchNotificationJob.sendNotification", "type", "update").increment();
-      scheduleMissingScreenshotNotificationsForBranch(branch, notifierId);
+    if (isUndeliverable(branchNotification)) {
+      return;
     }
 
-    handleSendBranchTranslatedMessage(branchNotificationMessageSender, branch, branchNotification);
+    try {
+      if (shouldSendNewMessage(branchNotification, branchNotificationInfo)) {
+        sendNewMessage(
+            branchNotificationMessageSender, branch, branchNotification, branchNotificationInfo);
+        meterRegistry.counter("branchNotificationJob.sendNotification", "type", "new").increment();
+        scheduleMissingScreenshotNotificationsForBranch(branch, notifierId);
+      } else if (shouldSendUpdatedMessage(branchNotification, branchNotificationInfo)) {
+        sendUpdatedMessage(
+            branchNotificationMessageSender, branch, branchNotification, branchNotificationInfo);
+        meterRegistry
+            .counter("branchNotificationJob.sendNotification", "type", "update")
+            .increment();
+        scheduleMissingScreenshotNotificationsForBranch(branch, notifierId);
+      }
+
+      handleSendBranchTranslatedMessage(
+          branchNotificationMessageSender, branch, branchNotification);
+    } catch (BranchNotificationRecipientUnreachableException e) {
+      markUndeliverable(branchNotificationMessageSender, branch, branchNotification, e);
+    }
+  }
+
+  boolean isUndeliverable(BranchNotification branchNotification) {
+    if (branchNotification.getUndeliverableReason() != null) {
+      logger.debug(
+          "Skip undeliverable notification, branch notification: {}, reason: {}",
+          branchNotification.getId(),
+          branchNotification.getUndeliverableReason());
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Records that the recipient can't be reached so no more messages are sent for this branch and
+   * notifier. The notification job doesn't fail.
+   */
+  void markUndeliverable(
+      BranchNotificationMessageSender branchNotificationMessageSender,
+      Branch branch,
+      BranchNotification branchNotification,
+      BranchNotificationRecipientUnreachableException e) {
+    logger.warn(
+        "Notification recipient unreachable, stop notifying. notifier: {}, branch: {} ({}), username: {}, reason: {}",
+        branchNotificationMessageSender.getId(),
+        branch.getId(),
+        branch.getName(),
+        getUsername(branch),
+        e.getReason());
+
+    branchNotification.setUndeliverableReason(e.getReason());
+    branchNotificationRepository.save(branchNotification);
+
+    meterRegistry
+        .counter(
+            "branchNotificationJob.recipientUnreachable",
+            "notifierId",
+            branchNotificationMessageSender.getId(),
+            "reason",
+            e.getReason())
+        .increment();
   }
 
   private void handleSendBranchTranslatedMessage(
@@ -302,8 +354,16 @@ public class BranchNotificationService {
     BranchNotification branchNotification =
         getOrCreateBranchNotification(branch, branchNotificationMessageSender.getId());
 
-    if (shouldSendScreenshotMissingMessage(branch, branchNotification)) {
-      sendScreenshotMissingMessage(branchNotificationMessageSender, branch, branchNotification);
+    if (isUndeliverable(branchNotification)) {
+      return;
+    }
+
+    try {
+      if (shouldSendScreenshotMissingMessage(branch, branchNotification)) {
+        sendScreenshotMissingMessage(branchNotificationMessageSender, branch, branchNotification);
+      }
+    } catch (BranchNotificationRecipientUnreachableException e) {
+      markUndeliverable(branchNotificationMessageSender, branch, branchNotification, e);
     }
   }
 

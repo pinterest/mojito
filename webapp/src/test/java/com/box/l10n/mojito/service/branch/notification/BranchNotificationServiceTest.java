@@ -32,6 +32,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -191,6 +192,100 @@ public class BranchNotificationServiceTest extends ServiceTestBase {
             branchNotification == null
                 || branchNotification.getScreenshotMissingMsgSentAt() == null)
         .isTrue();
+  }
+
+  @Test
+  public void recipientUnreachableIsRecordedAndNotRetried() throws InterruptedException {
+    String unreachableNotifierId = "noop-unreachable";
+    AtomicInteger sendNewMessageCount = new AtomicInteger();
+
+    BranchNotificationMessageSenderNoop branchNotificationMessageSenderUnreachable =
+        new BranchNotificationMessageSenderNoop(unreachableNotifierId) {
+          @Override
+          public String sendNewMessage(
+              String branchName, String repo, String username, List<String> sourceStrings) {
+            sendNewMessageCount.incrementAndGet();
+            throw new BranchNotificationRecipientUnreachableException(
+                "channel_not_found", new RuntimeException("channel_not_found"));
+          }
+        };
+
+    branchNotificationService.branchNotificationMessageSenders
+        .mapIdToBranchNotificationMessageSender.put(
+        unreachableNotifierId, branchNotificationMessageSenderUnreachable);
+
+    BranchTestData branchTestData =
+        new BranchTestData(testIdWatcher, Set.of(unreachableNotifierId));
+
+    waitForCondition(
+        "Branch1 must have associated text units",
+        () ->
+            !this.branchStatisticService
+                .getTextUnitDTOsForBranch(branchTestData.getBranch1())
+                .isEmpty());
+
+    // Must not throw: an unreachable recipient doesn't fail the notification job
+    branchNotificationService.sendNotificationsForBranch(branchTestData.getBranch1().getId());
+
+    BranchNotification branchNotification =
+        branchNotificationRepository.findByBranchAndNotifierId(
+            branchTestData.getBranch1(), unreachableNotifierId);
+    assertThat(branchNotification.getUndeliverableReason()).isEqualTo("channel_not_found");
+    assertThat(branchNotification.getNewMsgSentAt()).isNull();
+    assertThat(branchNotification.getMessageId()).isNull();
+
+    // Further runs skip the branch without calling the sender
+    sendNewMessageCount.set(0);
+    branchNotificationService.sendNotificationsForBranch(branchTestData.getBranch1().getId());
+    assertThat(sendNewMessageCount.get()).isZero();
+  }
+
+  @Test
+  public void undeliverableSkipsScreenshotMissingMessage() throws InterruptedException {
+    String undeliverableNotifierId = "noop-undeliverable-screenshot";
+    AtomicInteger sendScreenshotMissingMessageCount = new AtomicInteger();
+
+    BranchNotificationMessageSenderNoop branchNotificationMessageSender =
+        new BranchNotificationMessageSenderNoop(undeliverableNotifierId) {
+          @Override
+          public void sendScreenshotMissingMessage(
+              String branchName, String messageId, String username) {
+            sendScreenshotMissingMessageCount.incrementAndGet();
+          }
+        };
+
+    branchNotificationService.branchNotificationMessageSenders
+        .mapIdToBranchNotificationMessageSender.put(
+        undeliverableNotifierId, branchNotificationMessageSender);
+
+    BranchTestData branchTestData =
+        new BranchTestData(testIdWatcher, Set.of(undeliverableNotifierId));
+
+    // Wait for the asynchronous new message so it can't overwrite the undeliverable reason below
+    waitForCondition(
+        "Branch1 new notification must be sent",
+        () -> {
+          BranchNotification bn =
+              branchNotificationRepository.findByBranchAndNotifierId(
+                  branchTestData.getBranch1(), undeliverableNotifierId);
+          return bn != null && bn.getNewMsgSentAt() != null;
+        });
+
+    BranchNotification branchNotification =
+        branchNotificationRepository.findByBranchAndNotifierId(
+            branchTestData.getBranch1(), undeliverableNotifierId);
+    branchNotification.setUndeliverableReason("users_not_found");
+    branchNotificationRepository.save(branchNotification);
+
+    branchNotificationService.sendMissingScreenshotNotificationForBranchWithSender(
+        branchNotificationMessageSender, branchTestData.getBranch1().getId());
+
+    assertThat(sendScreenshotMissingMessageCount.get()).isZero();
+    assertThat(
+            branchNotificationRepository
+                .findByBranchAndNotifierId(branchTestData.getBranch1(), undeliverableNotifierId)
+                .getScreenshotMissingMsgSentAt())
+        .isNull();
   }
 
   @Test
